@@ -22,6 +22,13 @@
 #define APA102_FLASH_G     0
 #define APA102_FLASH_B     0
 #define MIRROR_SERIAL      0   // GPIO43 is UART TX on this board
+#elif defined(BOARD_LILYGO_T_DISPLAY_C5)
+// LilyGO T-Display C5 (ESP32-C5): no onboard buzzer or user LED — the
+// GPIOs are all committed to the LCD/touch/battery-management chips.
+// Runs headless (no display driver here), sniffing + USB CDC JSON only.
+#define USE_BUZZER         0
+#define USE_LED            0
+#define MIRROR_SERIAL      0
 #else
 // Seeed XIAO ESP32-S3
 #define BUZZER_PIN         3
