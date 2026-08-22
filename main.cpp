@@ -5,7 +5,11 @@
 #include <string.h>
 #include <SPIFFS.h>
 #include <Preferences.h>
+#ifdef BOARD_LILYGO_T_DISPLAY_C5
+#include "display_c5.h"
+#else
 #include "display_dongle.h"
+#endif
 
 // ============================================================
 // CONFIG  (board defaults; override via platformio build_flags)
@@ -1620,7 +1624,7 @@ void setup() {
   Serial.setTxTimeoutMs(0);
   delay(300);
 
-#ifdef BOARD_LILYGO_T_DONGLE_S3
+#if defined(BOARD_LILYGO_T_DONGLE_S3) || defined(BOARD_LILYGO_T_DISPLAY_C5)
   dongleDisplayInit();
 #endif
 
@@ -1696,7 +1700,7 @@ void setup() {
   lastHeartbeat = millis();
   fyLastSaveAt  = millis();
 
-#ifdef BOARD_LILYGO_T_DONGLE_S3
+#if defined(BOARD_LILYGO_T_DONGLE_S3) || defined(BOARD_LILYGO_T_DISPLAY_C5)
   dongleDisplayShowIdle(currentChannel, fyDetCount);
 #endif
 }
