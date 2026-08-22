@@ -128,7 +128,12 @@ static const size_t SSID_KEYWORD_COUNT = sizeof(target_ssid_keywords) / sizeof(t
 #define FY_SESSION_FILE      "/session.json"
 #define FY_SESSION_TMP       "/session.tmp"
 #define FY_PREV_FILE         "/prev_session.json"
+#define FY_PREV_TMP          "/prev_session.tmp"
 #define AUTOSAVE_INTERVAL_MS 60000
+// Space always kept free for the next session.json/.tmp write cycle, so a
+// growing prev_session.json can never starve live logging of the room it
+// needs. ~2x MAX_DETECTIONS worst-case record size, rounded up.
+#define FY_PREV_HEADROOM_BYTES 65536
 
 // ============================================================
 // TARGET OUI LIST  (all lowercase, colons only)
@@ -926,7 +931,10 @@ static uint32_t fyCRC32Update(uint32_t crc, const uint8_t* data, size_t len) {
 //
 // Boot-time recovery:
 //   - Try /session.json. If missing or CRC-invalid, try /session.tmp.
-//   - Copy whichever validates to /prev_session.json, then delete both.
+//   - Merge whichever validates INTO /prev_session.json (append, not
+//     overwrite — this board has no battery, so it will reboot many times
+//     between a detection and someone actually downloading the data), then
+//     delete both. See fyPromotePrevSession().
 
 static size_t fySerializeDet(const FYDetection& d, char* dst, size_t cap) {
   char ssidEsc[sizeof(d.ssid) * 6 + 1];
@@ -1081,8 +1089,67 @@ static void fySaveSession() {
              savedCount, (unsigned)payloadBytes, (unsigned long)crc);
 }
 
-// Promote any valid session file from last boot into /prev_session.json, then
-// start this boot with a fresh empty table. Preserves history across power cycles.
+// Reads a session envelope's header (line 1) and confirms the declared body
+// length actually matches the file size. Doesn't check the CRC — that's what
+// fyValidateSessionFile() is for, used on the live /session.json path. This
+// is only for reading back whatever history already exists in
+// /prev_session.json, and a corrupt/missing prior file degrades to "treat as
+// empty" rather than propagating the corruption into the merged result.
+static bool fyReadSessionEnvelope(const char* path, size_t& outBodyBytes,
+                                   uint32_t& outCount, size_t& outHeaderLen) {
+  if (!SPIFFS.exists(path)) return false;
+  File f = SPIFFS.open(path, "r");
+  if (!f) return false;
+  String hdr = f.readStringUntil('\n');
+  size_t fileSize = f.size();
+  f.close();
+  if (hdr.length() < 10 || hdr[0] != '{') return false;
+
+  const char* b = strstr(hdr.c_str(), "\"bytes\":");
+  const char* n = strstr(hdr.c_str(), "\"count\":");
+  if (!b) return false;
+  long long bv = 0;
+  if (sscanf(b + 8, "%lld", &bv) != 1 || bv < 2) return false;  // "[]" minimum
+  long long nv = 0;
+  if (n) sscanf(n + 8, "%lld", &nv);  // missing/unparseable count -> 0, non-fatal
+
+  size_t headerLen = hdr.length() + 1;
+  if (fileSize != headerLen + (size_t)bv) return false;  // size mismatch — corrupt
+
+  outBodyBytes = (size_t)bv;
+  outCount     = (uint32_t)(nv > 0 ? nv : 0);
+  outHeaderLen = headerLen;
+  return true;
+}
+
+// Streams `len` body bytes of `path` (starting `skip` bytes past the header —
+// skip=1 skips the leading '[') into `dst` if given, folding them into `crc`
+// either way. Called twice with the same arguments: once with dst=nullptr to
+// compute the merged CRC, once for real to write it — keeps RAM use to one
+// small buffer regardless of how large the growing history file gets.
+static void fyStreamBodySlice(const char* path, size_t headerLen, size_t skip,
+                               size_t len, File* dst, uint32_t& crc) {
+  if (len == 0) return;
+  File f = SPIFFS.open(path, "r");
+  if (!f) return;
+  f.seek(headerLen + skip);
+  uint8_t buf[256];
+  size_t remaining = len;
+  while (remaining > 0) {
+    size_t want = remaining < sizeof(buf) ? remaining : sizeof(buf);
+    int n = f.read(buf, want);
+    if (n <= 0) break;
+    crc = fyCRC32Update(crc, buf, (size_t)n);
+    if (dst) dst->write(buf, (size_t)n);
+    remaining -= (size_t)n;
+  }
+  f.close();
+}
+
+// Appends this boot's completed session into /prev_session.json rather than
+// overwriting it — this board has no battery, so it will reboot many times
+// between a detection and someone actually pulling the data off over USB.
+// Growth is bounded only by available flash; see the headroom check below.
 static void fyPromotePrevSession() {
   if (!fySpiffsReady) return;
 
@@ -1097,18 +1164,70 @@ static void fyPromotePrevSession() {
     return;
   }
 
-  if (!fySpiffsCopy(source, FY_PREV_FILE)) {
-    dualPrintf("[flockyou] failed to promote %s → %s\n", source, FY_PREV_FILE);
+  size_t srcBytes = 0, srcHdrLen = 0; uint32_t srcCount = 0;
+  if (!fyReadSessionEnvelope(source, srcBytes, srcCount, srcHdrLen)) {
+    dualPrintf("[flockyou] failed to read %s envelope — nothing appended\n", source);
+    if (SPIFFS.exists(FY_SESSION_FILE)) SPIFFS.remove(FY_SESSION_FILE);
+    if (SPIFFS.exists(FY_SESSION_TMP))  SPIFFS.remove(FY_SESSION_TMP);
     return;
   }
+  size_t srcInner = srcBytes - 2;  // strip this session's own outer [ ]
+
+  size_t prevBytes = 0, prevHdrLen = 0; uint32_t prevCount = 0;
+  bool havePrev = fyReadSessionEnvelope(FY_PREV_FILE, prevBytes, prevCount, prevHdrLen);
+  size_t prevInner = havePrev ? prevBytes - 2 : 0;
+
+  bool     needComma   = (prevInner > 0 && srcInner > 0);
+  size_t   mergedInner = prevInner + (needComma ? 1 : 0) + srcInner;
+  size_t   mergedBytes = mergedInner + 2;  // fresh outer [ ]
+  uint32_t mergedCount = prevCount + srcCount;
+
+  size_t freeBytes = SPIFFS.totalBytes() - SPIFFS.usedBytes();
+  if (mergedBytes + 128 + FY_PREV_HEADROOM_BYTES > freeBytes) {
+    dualPrintf("[flockyou] prev_session.json full (%u bytes free) — this "
+               "boot's session NOT appended, existing history preserved. "
+               "Download and clear it soon.\n", (unsigned)freeBytes);
+    if (SPIFFS.exists(FY_SESSION_FILE)) SPIFFS.remove(FY_SESSION_FILE);
+    if (SPIFFS.exists(FY_SESSION_TMP))  SPIFFS.remove(FY_SESSION_TMP);
+    return;
+  }
+
+  // Pass 1: compute the merged CRC without writing anything.
+  uint32_t crc = 0;
+  crc = fyCRC32Update(crc, (const uint8_t*)"[", 1);
+  fyStreamBodySlice(FY_PREV_FILE, prevHdrLen, 1, prevInner, nullptr, crc);
+  if (needComma) crc = fyCRC32Update(crc, (const uint8_t*)",", 1);
+  fyStreamBodySlice(source, srcHdrLen, 1, srcInner, nullptr, crc);
+  crc = fyCRC32Update(crc, (const uint8_t*)"]", 1);
+
+  // Pass 2: write it for real.
+  File out = SPIFFS.open(FY_PREV_TMP, "w");
+  if (!out) {
+    dualPrintln("[flockyou] cannot open prev_session.tmp — nothing appended");
+    if (SPIFFS.exists(FY_SESSION_FILE)) SPIFFS.remove(FY_SESSION_FILE);
+    if (SPIFFS.exists(FY_SESSION_TMP))  SPIFFS.remove(FY_SESSION_TMP);
+    return;
+  }
+  out.printf("{\"v\":1,\"count\":%u,\"bytes\":%u,\"crc\":\"0x%08lX\"}\n",
+             (unsigned)mergedCount, (unsigned)mergedBytes, (unsigned long)crc);
+  out.write((const uint8_t*)"[", 1);
+  uint32_t unused = 0;  // pass 2 already trusts pass 1's crc; ignore this one
+  fyStreamBodySlice(FY_PREV_FILE, prevHdrLen, 1, prevInner, &out, unused);
+  if (needComma) out.write((const uint8_t*)",", 1);
+  fyStreamBodySlice(source, srcHdrLen, 1, srcInner, &out, unused);
+  out.write((const uint8_t*)"]", 1);
+  out.close();
+
   if (SPIFFS.exists(FY_SESSION_FILE)) SPIFFS.remove(FY_SESSION_FILE);
   if (SPIFFS.exists(FY_SESSION_TMP))  SPIFFS.remove(FY_SESSION_TMP);
 
-  File v = SPIFFS.open(FY_PREV_FILE, "r");
-  size_t sz = v ? v.size() : 0;
-  if (v) v.close();
-  dualPrintf("[flockyou] prior session promoted from %s (%u bytes)\n",
-             source, (unsigned)sz);
+  if (!fyAtomicPromote(FY_PREV_TMP, FY_PREV_FILE)) {
+    dualPrintln("[flockyou] promote of merged prev_session FAILED — "
+                "merged data left in prev_session.tmp for recovery");
+    return;
+  }
+  dualPrintf("[flockyou] prev_session.json: %u det total, %u bytes (+%u det this boot)\n",
+             (unsigned)mergedCount, (unsigned)mergedBytes, (unsigned)srcCount);
 }
 
 // ============================================================
