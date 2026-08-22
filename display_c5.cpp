@@ -267,10 +267,11 @@ void dongleDisplayInit() {
   digitalWrite(C5_LCD_RST, HIGH);
   delay(125);
 
-  // Raw ST7789 init: software reset, wake, 16bpp color, MADCTL for
-  // mirror-X + BGR order (matches esp_lcd_panel_mirror(true,false) +
-  // rgb_endian=BGR in LilyGO's vendor-driver example), inversion on,
-  // normal display mode, display on.
+  // Raw ST7789 init: software reset, wake, 16bpp color, MADCTL for BGR
+  // order, inversion on, normal display mode, display on.
+  // Note: the mirror-X bit (0x40) from LilyGO's vendor-driver example
+  // (esp_lcd_panel_mirror(true,false)) mirrored our image left-right on
+  // real hardware — dropped it; MADCTL is just BGR order here.
   lcdCmd(ST_SWRESET);
   delay(150);
   lcdCmd(ST_SLPOUT);
@@ -278,7 +279,7 @@ void dongleDisplayInit() {
   uint8_t colmod = 0x55;  // 16 bits/pixel
   lcdCmd(ST_COLMOD, &colmod, 1);
   delay(10);
-  uint8_t madctl = 0x40 /* MX: mirror X */ | 0x08 /* BGR */;
+  uint8_t madctl = 0x08;  // BGR
   lcdCmd(ST_MADCTL, &madctl, 1);
   lcdCmd(ST_INVON);
   lcdCmd(ST_NORON);
@@ -292,6 +293,32 @@ void dongleDisplayInit() {
   drawTextCentered(6, "FLOCK-YOU", 2, COL_WHITE, COL_TEAL);
 }
 
+// Everything on the idle screen that never changes once drawn — kept
+// separate from the value readouts below so a channel/detection-count
+// update doesn't repaint (and flicker) "SCANNING" and the labels.
+static void drawIdleStatic() {
+  fillRect(0, 26, C5_LCD_W, C5_LCD_H - 26, COL_BLACK);
+  drawTextCentered(50, "SCANNING", 2, COL_GREEN, COL_BLACK);
+  drawText(10, 100, "CHANNEL", 1, COL_GRAY, COL_BLACK);
+  drawText(10, 170, "DETECTIONS", 1, COL_GRAY, COL_BLACK);
+  fillRect(0, C5_LCD_H - 20, C5_LCD_W, 20, COL_DKGREEN);
+  drawTextCentered(C5_LCD_H - 16, "flock-you passive sniffer", 1, COL_WHITE, COL_DKGREEN);
+}
+
+// Just the two numeric readouts — safe to call on every channel/count
+// change without touching (or flickering) the rest of the idle screen.
+static void drawIdleValues(uint8_t ch, int detCount) {
+  char buf[24];
+
+  fillRect(0, 114, C5_LCD_W, 24, COL_BLACK);
+  snprintf(buf, sizeof(buf), "%u", (unsigned)ch);
+  drawTextCentered(114, buf, 3, COL_WHITE, COL_BLACK);
+
+  fillRect(0, 184, C5_LCD_W, 24, COL_BLACK);
+  snprintf(buf, sizeof(buf), "%d", detCount);
+  drawTextCentered(184, buf, 3, detCount > 0 ? COL_YELLOW : COL_WHITE, COL_BLACK);
+}
+
 void dongleDisplayShowIdle(uint8_t ch, int detCount) {
   lastCh = ch;
   lastHits = detCount;
@@ -299,21 +326,8 @@ void dongleDisplayShowIdle(uint8_t ch, int detCount) {
   alertUntilMs = 0;
   if (!panelReady) return;
 
-  fillRect(0, 26, C5_LCD_W, C5_LCD_H - 26, COL_BLACK);
-
-  drawTextCentered(50, "SCANNING", 2, COL_GREEN, COL_BLACK);
-
-  char buf[24];
-  drawText(10, 100, "CHANNEL", 1, COL_GRAY, COL_BLACK);
-  snprintf(buf, sizeof(buf), "%u", (unsigned)ch);
-  drawTextCentered(114, buf, 3, COL_WHITE, COL_BLACK);
-
-  drawText(10, 170, "DETECTIONS", 1, COL_GRAY, COL_BLACK);
-  snprintf(buf, sizeof(buf), "%d", detCount);
-  drawTextCentered(184, buf, 3, detCount > 0 ? COL_YELLOW : COL_WHITE, COL_BLACK);
-
-  fillRect(0, C5_LCD_H - 20, C5_LCD_W, 20, COL_DKGREEN);
-  drawTextCentered(C5_LCD_H - 16, "flock-you passive sniffer", 1, COL_WHITE, COL_DKGREEN);
+  drawIdleStatic();
+  drawIdleValues(ch, detCount);
 }
 
 void dongleDisplayShowAlert(const char* method, const char* mac, int8_t rssi,
@@ -376,7 +390,9 @@ void dongleDisplayTick(unsigned long now, uint8_t ch, int detCount) {
     return;
   }
   if (!inAlert && (ch != lastCh || detCount != lastHits)) {
-    dongleDisplayShowIdle(ch, detCount);
+    lastCh = ch;
+    lastHits = detCount;
+    if (panelReady) drawIdleValues(ch, detCount);
   }
 }
 
