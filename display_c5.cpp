@@ -15,12 +15,15 @@
 // tx_color instead of the vendor helper.
 
 // LilyGO T-Display C5 (ESP32-C5): 1.9" 170x320 ST7789 IPS over SPI2.
-// Pins / panel config (mirror, invert, gap) match LilyGO's own
-// examples/lcd/lcd.ino — the only source of truth since there's no
-// PlatformIO board def for this board yet.
-#define C5_LCD_CS   3
+// Pins from the repo's canonical include/board_config.h — NOT from
+// examples/lcd/lcd.ino, whose local #defines (LCD_PIN_CS=3, LCD_PIN_RST=0)
+// are wrong for this board: GPIO3 is actually I2C SCL and GPIO0 is the
+// user button, not the LCD reset line. Using those silently produced a
+// black screen (backlight on, but CS never asserted so the ST7789 never
+// saw a single command).
+#define C5_LCD_CS   26
 #define C5_LCD_DC   8
-#define C5_LCD_RST  0
+#define C5_LCD_RST  23
 #define C5_LCD_MOSI 9
 #define C5_LCD_SCLK 7
 #define C5_LCD_BL   25
