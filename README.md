@@ -265,6 +265,22 @@ No buzzer on this env.
 
 Boot sound (XIAO only): first 6 notes of Super Mario Bros. World 1-2 (underground).
 
+### LilyGO T-Display C5 (`BOARD_LILYGO_T_DISPLAY_C5`) — experimental, not upstream
+
+ESP32-C5 (RISC-V), not ESP32-S3 — a different chip family than every other board here. Not officially supported by this repo or by upstream PlatformIO (its `espressif32` platform has no ESP32-C5 board definitions at all as of this writing); this env pulls the [pioarduino](https://github.com/pioarduino/platform-espressif32) community fork instead. Treat it as a proof of concept, not a supported target.
+
+| Pin | Function |
+|-----|----------|
+| GPIO 26, 23, 8, 9, 7, 25 | ST7789 display (CS, RST, DC, MOSI, SCLK, backlight power) |
+| — | No buzzer, no onboard user LED — every spare GPIO is committed to the LCD/touch/battery-management chips |
+| USB CDC | Serial JSON for Flask dashboard, over the chip's built-in USB-Serial/JTAG (needs `ARDUINO_USB_MODE=1` *and* `ARDUINO_USB_CDC_ON_BOOT=1` — the C5 has no native USB-OTG like the S3) |
+
+**Display driver:** none of LVGL, LovyanGFX, TFT_eSPI, or LilyGO's own `esp_lcd_st7789` vendor driver — none have (or bundle) ESP32-C5 support yet, and the vendor driver is an out-of-tree IDF managed component arduino-esp32 doesn't ship. `display_c5.cpp` talks to the panel directly over ESP-IDF's `esp_lcd_panel_io` SPI transport (`esp_lcd_panel_io_tx_param`/`tx_color`), sending raw ST7789 init/address/write commands by hand. Text uses the standard Adafruit_GFX 5x7 bitmap font (BSD licensed — the glyph data table only, not the library), rendered a line at a time through a small reusable buffer rather than a full 170×320 framebuffer, to stay light on the C5's 320 KB SRAM.
+
+**Display UI:** idle screen shows a `FLOCK-YOU` header, `SCANNING`, current WiFi channel, and unique hit count — the static labels are drawn once and only the two numbers repaint on change, to avoid flicker during channel hopping (every ~250 ms). On each emitted detection, flips to a full red `DETECTED` screen with the method (wrapped), MAC, an RSSI bar, and channel, then reverts to idle after the usual cooldown.
+
+Board pinout came from the repo's canonical [`include/board_config.h`](https://github.com/Xinyuan-LilyGO/T-Display-C5/blob/master/include/board_config.h) — its `examples/lcd/lcd.ino` has different, incorrect local pin `#define`s (GPIO3/GPIO0 for CS/RST, which are actually I2C SCL and the user button) that produce a backlit-but-blank screen if used.
+
 ### Detection audio
 
 Each tier has its own tone (see the table above), so the detection method is clear without looking at the screen. Individual tiers can be muted from the dashboard's **Audio** panel; muting affects the buzzer only, and detections still log and export. The mask lives in NVS under `flockyou/beepmask` and survives a power cycle.
@@ -286,6 +302,13 @@ pio device monitor
 `platformio.ini` and `partitions.csv` are at the root: 6 MB app, 1.94 MB SPIFFS, and a 20 KB `nvs` partition that holds the per-tier beep mask. XIAO needs no extra libraries.
 
 > **T-Dongle S3:** `platformio.ini` on this branch defines only `xiao_esp32s3`. The `display_dongle.cpp` source is present but excluded by `build_src_filter`, and there is no `lilygo_t_dongle_s3` env, so the T-Dongle cannot be built here yet. Tracked in [#50](https://github.com/colonelpanichacks/flock-you/issues/50) with a proposed env in [#48](https://github.com/colonelpanichacks/flock-you/pull/48).
+
+```bash
+pio run -e lilygo_t_display_c5           # build
+pio run -e lilygo_t_display_c5 -t upload # flash
+```
+
+First build downloads the pioarduino platform + the ESP32-C5 RISC-V toolchain (~10 min); later builds are fast. Experimental — see the T-Display C5 section above.
 
 ---
 
