@@ -5,7 +5,11 @@
 #include <string.h>
 #include <SPIFFS.h>
 #include <Preferences.h>
+#ifdef BOARD_LILYGO_T_DISPLAY_C5
+#include "display_c5.h"
+#else
 #include "display_dongle.h"
+#endif
 
 // ============================================================
 // CONFIG  (board defaults; override via platformio build_flags)
@@ -22,6 +26,13 @@
 #define APA102_FLASH_G     0
 #define APA102_FLASH_B     0
 #define MIRROR_SERIAL      0   // GPIO43 is UART TX on this board
+#elif defined(BOARD_LILYGO_T_DISPLAY_C5)
+// LilyGO T-Display C5 (ESP32-C5): no onboard buzzer or user LED — the
+// GPIOs are all committed to the LCD/touch/battery-management chips.
+// Runs headless (no display driver here), sniffing + USB CDC JSON only.
+#define USE_BUZZER         0
+#define USE_LED            0
+#define MIRROR_SERIAL      0
 #else
 // Seeed XIAO ESP32-S3
 #define BUZZER_PIN         3
@@ -1613,7 +1624,7 @@ void setup() {
   Serial.setTxTimeoutMs(0);
   delay(300);
 
-#ifdef BOARD_LILYGO_T_DONGLE_S3
+#if defined(BOARD_LILYGO_T_DONGLE_S3) || defined(BOARD_LILYGO_T_DISPLAY_C5)
   dongleDisplayInit();
 #endif
 
@@ -1689,7 +1700,7 @@ void setup() {
   lastHeartbeat = millis();
   fyLastSaveAt  = millis();
 
-#ifdef BOARD_LILYGO_T_DONGLE_S3
+#if defined(BOARD_LILYGO_T_DONGLE_S3) || defined(BOARD_LILYGO_T_DISPLAY_C5)
   dongleDisplayShowIdle(currentChannel, fyDetCount);
 #endif
 }
