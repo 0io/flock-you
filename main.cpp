@@ -47,20 +47,6 @@
 #define LED_FLASH_MS       120
 #define MIRROR_BAUD        115200
 
-#define CHANNEL_MODE_FULL_HOP   0
-#define CHANNEL_MODE_CUSTOM     1
-#define CHANNEL_MODE_SINGLE     2
-
-#define CHANNEL_MODE CHANNEL_MODE_CUSTOM
-#define CHANNEL_DWELL_MS 250  // Changed to 2 x 125ms to aid in faster detection.  125ms is the observed hop time of the cameras (credit to nsm_barri for the observation).
-#define SINGLE_CHANNEL 1
-// Channel order reversed to aid in faster detection.  Credit to nsm_barri for the observation on the ascending hop order of the cameras.
-static const uint8_t customChannels[]  = {11, 6, 1};
-static const size_t  customChannelCount = sizeof(customChannels) / sizeof(customChannels[0]);
-
-static const uint8_t fullHopChannels[] = {11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1};
-static const size_t  fullHopChannelCount = sizeof(fullHopChannels) / sizeof(fullHopChannels[0]);
-
 #define HEARTBEAT_MS    30000
 #define RSSI_MIN        -95
 #define ALERT_COOLDOWN_MS 5000
@@ -215,10 +201,26 @@ static volatile size_t alertHead = 0;  // written by callback
 static volatile size_t alertTail = 0;  // read by loop()
 static portMUX_TYPE    queueMux  = portMUX_INITIALIZER_UNLOCKED;
 
+// ============================================================
+// PHASE 0 INSTRUMENTATION — see PROJECT_PLAN_5GHZ.md §Phase 0
+//
+// On a single-core chip driving a display, a ring-buffer overrun (the queue
+// filling faster than loop() drains it) is the silent failure mode: frames
+// just vanish with no error anywhere. These counters make that visible over
+// USB CDC instead of discovering it later as "why did I miss that camera."
+// ============================================================
+static volatile uint32_t statFramesSeen        = 0;
+static volatile uint32_t statFramesDroppedRssi = 0;
+static volatile uint32_t statCbMaxUs           = 0;
+static volatile size_t   statQueueHighWater    = 0;  // deepest the ring buffer got
+
 static void IRAM_ATTR enqueueAlert(AlertType type, const uint8_t* mac, int8_t rssi,
                                     uint8_t ch, const char* ssid, const char* kind) {
   portENTER_CRITICAL_ISR(&queueMux);
   size_t next = (alertHead + 1) % ALERT_QUEUE_SIZE;
+  size_t depth = (next >= alertTail) ? (next - alertTail)
+                                     : (next + ALERT_QUEUE_SIZE - alertTail);
+  if (depth > statQueueHighWater) statQueueHighWater = depth;
   if (next == alertTail) {                         // drop if full — loop() is behind
     portEXIT_CRITICAL_ISR(&queueMux);
     return;
@@ -268,13 +270,60 @@ static unsigned long fyLastSaveAt     = 0;
 static int           fyLastSaveCount  = 0;
 
 // ============================================================
+// CHANNEL PLANS  (runtime, replaces old compile-time CHANNEL_MODE)
+//
+// See PROJECT_PLAN_5GHZ.md Phase 1. Plan 0 is byte-identical to the old
+// CHANNEL_MODE_CUSTOM default: {11, 6, 1} at 250 ms dwell. Everything past
+// plan 1 is 5 GHz and only actually switches band on a chip that supports
+// esp_wifi_set_band_mode() (the C5) — see fySetChannel() below.
+// ============================================================
+
+typedef enum { BAND_2G4 = 0, BAND_5G = 1 } fy_band_t;
+
+typedef struct {
+  const char*    name;
+  fy_band_t      band;
+  const uint8_t* ch;
+  uint8_t        n;
+  uint16_t       dwell_ms;   // 0 = camp on ch[0], never auto-advance
+} fy_plan_t;
+
+// Channel order reversed to aid in faster detection. Credit to nsm_barri for
+// the observation on the ascending hop order of the cameras.
+static const uint8_t P_24_HOP[]  = {11, 6, 1};
+static const uint8_t P_24_CAMP[] = {1};
+#if defined(BOARD_LILYGO_T_DISPLAY_C5)
+static const uint8_t P_5_CAMP[]   = {36, 149};
+static const uint8_t P_5_NODFS[]  = {36, 40, 44, 48, 149, 153, 157, 161, 165};
+static const uint8_t P_5_DFS[]    = {52, 56, 60, 64, 100, 104, 108, 112, 116, 132, 136, 140, 144};
+#endif
+
+static const fy_plan_t FY_PLANS[] = {
+  {"2G4-HOP",  BAND_2G4, P_24_HOP,   3,   250},  // byte-identical to upstream default
+  {"2G4-CAMP", BAND_2G4, P_24_CAMP,  1,     0},
+#if defined(BOARD_LILYGO_T_DISPLAY_C5)
+  {"5G-CAMP",  BAND_5G,  P_5_CAMP,   2, 15000},
+  {"5G-NODFS", BAND_5G,  P_5_NODFS,  9, 15000},
+  {"5G-DFS",   BAND_5G,  P_5_DFS,   13, 15000},  // tiers 1-2 only — passive-only band, see §3.3
+#endif
+};
+static const size_t FY_PLAN_COUNT = sizeof(FY_PLANS) / sizeof(FY_PLANS[0]);
+
+// ============================================================
 // STATE
 // ============================================================
 
 static uint8_t  currentChannel = 1;
-static size_t   customChannelIndex = 0;
-static size_t   fullHopIndex = 0;
+static fy_band_t g_band = BAND_2G4;   // radio's actual band; esp_wifi_start() defaults here
+static size_t   fyPlanIdx = 0;        // index into FY_PLANS
+static size_t   fyChanIdx = 0;        // index into current plan's channel array
+static bool     fyManualHold = false; // true once the button has taken over channel advance
 static unsigned long lastHop = 0;
+
+static Preferences fyPrefs;
+static const char* FY_NVS_NS    = "flockyou";
+static const char* FY_NVS_PLAN  = "plan";
+static const char* FY_NVS_CHIDX = "chidx";
 static unsigned long lastHeartbeat = 0;
 static volatile bool sniffingStopped = false;
 
@@ -530,17 +579,12 @@ static bool matchSsidKeyword(const char* ssid) {
   return false;
 }
 
-static const char* channelModeName() {
-  switch (CHANNEL_MODE) {
-    case CHANNEL_MODE_FULL_HOP: return "FULL_HOP";
-    case CHANNEL_MODE_CUSTOM:   return "CUSTOM";
-    case CHANNEL_MODE_SINGLE:   return "SINGLE";
-    default:                    return "UNKNOWN";
-  }
+static inline const char* channelModeName() {
+  return FY_PLANS[fyPlanIdx].name;
 }
 
 static inline uint16_t channelFreqMhz(uint8_t ch) {
-  return (ch >= 1 && ch <= 14) ? (uint16_t)(2407 + 5 * ch) : 0;
+  return (ch >= 1 && ch <= 14) ? (uint16_t)(2407 + 5 * ch) : (uint16_t)(5000 + 5 * ch);
 }
 
 // Returns true when this hit should be swallowed (no emit, no beep, no flash).
@@ -577,38 +621,171 @@ static void stopSniffing(const char* reason) {
   dualPrintf("[flockyou] sniffing stopped: %s\n", reason);
 }
 
-static void applyInitialChannel() {
-#if CHANNEL_MODE == CHANNEL_MODE_SINGLE
-  currentChannel = SINGLE_CHANNEL;
-#elif CHANNEL_MODE == CHANNEL_MODE_CUSTOM
-  currentChannel = customChannels[0];
+// Switches band (only meaningful on a chip with esp_wifi_set_band_mode(),
+// i.e. the C5) and channel. Checks every return code per Phase 3 — a
+// silently failed set_channel is otherwise indistinguishable from an empty
+// channel. See PROJECT_PLAN_5GHZ.md §3.1.
+static bool fySetChannel(fy_band_t band, uint8_t ch) {
+#if defined(BOARD_LILYGO_T_DISPLAY_C5)
+  if (band != g_band) {
+    esp_wifi_set_promiscuous(false);
+    esp_err_t berr = esp_wifi_set_band_mode(
+        band == BAND_5G ? WIFI_BAND_MODE_5G_ONLY : WIFI_BAND_MODE_2G_ONLY);
+    if (berr != ESP_OK) {
+      dualPrintf("[flockyou] set_band_mode failed: %d\n", (int)berr);
+      esp_wifi_set_promiscuous(true);
+      return false;
+    }
+    esp_wifi_set_bandwidth(WIFI_IF_STA, WIFI_BW_HT20);  // C5 defaults to HT40
+    esp_wifi_set_promiscuous(true);
+    g_band = band;
+  }
 #else
-  currentChannel = fullHopChannels[0];
+  (void)band;  // this chip has no 5 GHz radio — every plan here is BAND_2G4
 #endif
-  esp_wifi_set_channel(currentChannel, WIFI_SECOND_CHAN_NONE);
+  esp_err_t cerr = esp_wifi_set_channel(ch, WIFI_SECOND_CHAN_NONE);
+  if (cerr != ESP_OK) {
+    dualPrintf("[flockyou] set_channel(%u) failed: %d\n", (unsigned)ch, (int)cerr);
+    return false;
+  }
+  return true;
+}
+
+static void fyLoadPlanState() {
+  uint8_t idx = 0, ci = 0;
+  if (fyPrefs.begin(FY_NVS_NS, /*readOnly=*/true)) {
+    idx = fyPrefs.getUChar(FY_NVS_PLAN, 0);
+    ci  = fyPrefs.getUChar(FY_NVS_CHIDX, 0);
+    fyPrefs.end();
+  }
+  if (idx >= FY_PLAN_COUNT) idx = 0;
+  fyPlanIdx = idx;
+  const fy_plan_t* p = &FY_PLANS[fyPlanIdx];
+  if (ci >= p->n) ci = 0;
+  fyChanIdx = ci;
+}
+
+static void fySavePlanState() {
+  if (!fyPrefs.begin(FY_NVS_NS, /*readOnly=*/false)) {
+    dualPrintln("[flockyou] NVS open failed — channel plan not persisted");
+    return;
+  }
+  fyPrefs.putUChar(FY_NVS_PLAN, (uint8_t)fyPlanIdx);
+  fyPrefs.putUChar(FY_NVS_CHIDX, (uint8_t)fyChanIdx);
+  fyPrefs.end();
+}
+
+// Fresh flash (no NVS entry yet) lands on plan 0, index 0 — 2G4-HOP starting
+// at ch 11, byte-identical to upstream's old CHANNEL_MODE_CUSTOM default.
+static void applyInitialChannel() {
+  fyLoadPlanState();
+  const fy_plan_t* p = &FY_PLANS[fyPlanIdx];
+  currentChannel = p->ch[fyChanIdx];
+  fySetChannel(p->band, currentChannel);
   lastHop = millis();  // start dwell timer precisely when channel is first set
+}
+
+// Jump straight to a different plan (long-press button, or a future host
+// command). Always resets to that plan's first channel and clears manual
+// hold — a plan switch is a fresh start, not a continuation.
+static void fyApplyPlan(size_t idx) {
+  if (idx >= FY_PLAN_COUNT) idx = 0;
+  fyPlanIdx = idx;
+  fyChanIdx = 0;
+  fyManualHold = false;
+  const fy_plan_t* p = &FY_PLANS[fyPlanIdx];
+  currentChannel = p->ch[fyChanIdx];
+  fySetChannel(p->band, currentChannel);
+  lastHop = millis();
+  fySavePlanState();
 }
 
 static void updateChannelMode() {
   if (sniffingStopped) return;
-#if CHANNEL_MODE == CHANNEL_MODE_SINGLE
-  if (currentChannel != SINGLE_CHANNEL) {
-    currentChannel = SINGLE_CHANNEL;
-    esp_wifi_set_channel(currentChannel, WIFI_SECOND_CHAN_NONE);
-  }
-  return;
-#else
-  if (millis() - lastHop < CHANNEL_DWELL_MS) return;
-  #if CHANNEL_MODE == CHANNEL_MODE_CUSTOM
-    customChannelIndex = (customChannelIndex + 1) % customChannelCount;
-    currentChannel = customChannels[customChannelIndex];
-  #else
-    fullHopIndex = (fullHopIndex + 1) % fullHopChannelCount;
-    currentChannel = fullHopChannels[fullHopIndex];
-  #endif
-  esp_wifi_set_channel(currentChannel, WIFI_SECOND_CHAN_NONE);
+  const fy_plan_t* p = &FY_PLANS[fyPlanIdx];
+  if (p->n <= 1) return;              // camp plan — nothing to advance to
+  if (fyManualHold) return;           // button has taken over channel advance
+  if (millis() - lastHop < p->dwell_ms) return;
+  fyChanIdx = (fyChanIdx + 1) % p->n;
+  currentChannel = p->ch[fyChanIdx];
+  fySetChannel(p->band, currentChannel);
   lastHop = millis();
+}
+
+// ============================================================
+// PHASE 2 — GPIO0 (BOOT) BUTTON, manual plan/channel control
+//
+// GPIO0 is also a strapping pin: holding it during reset drops the board
+// into download mode. That's a bootloader-level behavior we can't (and
+// shouldn't try to) touch from application code — a button stuck low across
+// a reset should read as "someone is trying to flash it," not a crash.
+// C5-only: the XIAO S3 build keeps its original always-hopping behavior.
+// ============================================================
+#if defined(BOARD_LILYGO_T_DISPLAY_C5)
+#define BTN_PIN         0
+#define BTN_DEBOUNCE_MS 40
+#define BTN_LONG_MS     800
+
+static bool          btnRawLast   = HIGH;
+static bool          btnStable    = HIGH;
+static unsigned long btnChangeMs  = 0;
+static unsigned long btnPressMs   = 0;
+static bool          btnLongFired = false;
+
+// Short press: advance one channel within the current plan and latch manual
+// hold — auto-advance suspends until a long press picks a new plan. Cleaner
+// than racing the dwell timer for who owns the next hop.
+static void fyManualNextChannel() {
+  const fy_plan_t* p = &FY_PLANS[fyPlanIdx];
+  if (p->n > 1) {
+    fyChanIdx = (fyChanIdx + 1) % p->n;
+    currentChannel = p->ch[fyChanIdx];
+    fySetChannel(p->band, currentChannel);
+    lastHop = millis();
+  }
+  fyManualHold = true;
+  fySavePlanState();
+}
+
+static void buttonTick() {
+  bool raw = digitalRead(BTN_PIN);  // active low
+  unsigned long now = millis();
+
+  if (raw != btnRawLast) {
+    btnRawLast = raw;
+    btnChangeMs = now;
+  }
+
+  if (btnStable != raw && (now - btnChangeMs) >= BTN_DEBOUNCE_MS) {
+    btnStable = raw;
+    if (btnStable == LOW) {
+      btnPressMs   = now;
+      btnLongFired = false;
+    } else if (!btnLongFired) {
+      fyManualNextChannel();  // short press released before the long threshold
+    }
+  }
+
+  if (btnStable == LOW && !btnLongFired && (now - btnPressMs) >= BTN_LONG_MS) {
+    btnLongFired = true;
+    fyApplyPlan((fyPlanIdx + 1) % FY_PLAN_COUNT);
+  }
+}
 #endif
+
+#define STATS_INTERVAL_MS 10000
+static unsigned long lastStatsPrint = 0;
+
+// Phase 0 control-run instrumentation (see PROJECT_PLAN_5GHZ.md). Emitted
+// every STATS_INTERVAL_MS so a drive log can be diffed for ring-buffer
+// overruns after the fact instead of only during a live session.
+static void printStats() {
+  if (millis() - lastStatsPrint < STATS_INTERVAL_MS) return;
+  lastStatsPrint = millis();
+  dualPrintf("{\"event\":\"stats\",\"frames_seen\":%lu,\"frames_dropped_rssi\":%lu,"
+             "\"cb_max_us\":%lu,\"queue_high_water\":%lu}\n",
+             (unsigned long)statFramesSeen, (unsigned long)statFramesDroppedRssi,
+             (unsigned long)statCbMaxUs, (unsigned long)statQueueHighWater);
 }
 
 static void printHeartbeat() {
@@ -961,7 +1138,7 @@ static void emitDetectionJSON(const char* mac, const char* method, uint8_t tier,
       "{\"event\":\"detection\","
       "\"detection_method\":\"wifi_%s\","
       "\"detection_tier\":%u,"
-      "\"protocol\":\"wifi_2_4ghz\","
+      "\"protocol\":\"%s\","
       "\"mac_address\":\"%s\","
       "\"oui\":\"%s\","
       "\"device_name\":\"\","
@@ -969,8 +1146,8 @@ static void emitDetectionJSON(const char* mac, const char* method, uint8_t tier,
       "\"channel\":%u,"
       "\"frequency\":%u,"
       "\"ssid\":\"%s\"}\n",
-      method, (unsigned)tier, mac, oui, rssi,
-      (unsigned)ch, (unsigned)channelFreqMhz(ch), ssidEsc);
+      method, (unsigned)tier, (g_band == BAND_5G) ? "wifi_5ghz" : "wifi_2_4ghz",
+      mac, oui, rssi, (unsigned)ch, (unsigned)channelFreqMhz(ch), ssidEsc);
 }
 
 // ============================================================
@@ -991,8 +1168,6 @@ static void emitDetectionJSON(const char* mac, const char* method, uint8_t tier,
 // Parsed with substring + sscanf rather than a JSON library: the grammar is
 // three fixed shapes and pulling in ArduinoJson for it isn't worth the flash.
 
-static Preferences fyPrefs;
-static const char* FY_NVS_NS   = "flockyou";
 static const char* FY_NVS_BEEP = "beepmask";
 
 #define CMD_BUF_LEN 128
@@ -1043,8 +1218,11 @@ static void emitConfigJSON() {
   snprintf(tiers + o, sizeof(tiers) - o, "]");
 
   dualPrintf("{\"event\":\"config\",\"beep_mask\":%u,\"oui_count\":%u,"
+             "\"plan\":\"%s\",\"band\":\"%s\",\"channel\":%u,\"manual\":%u,"
              "\"tiers\":%s}\n",
-             (unsigned)fyBeepMask, (unsigned)OUI_COUNT, tiers);
+             (unsigned)fyBeepMask, (unsigned)OUI_COUNT,
+             FY_PLANS[fyPlanIdx].name, (g_band == BAND_5G) ? "5g" : "2g4",
+             (unsigned)currentChannel, fyManualHold ? 1u : 0u, tiers);
 }
 
 static void handleCommandLine(const char* line) {
@@ -1373,7 +1551,10 @@ static void IRAM_ATTR wifiSniffer(void* buf, wifi_promiscuous_pkt_type_t type) {
   wifi_ieee80211_mac_hdr_t*    hdr = (wifi_ieee80211_mac_hdr_t*)pkt->payload;
   int8_t rssi = pkt->rx_ctrl.rssi;
 
-  if (rssi < RSSI_MIN) return;
+  statFramesSeen = statFramesSeen + 1;
+  if (rssi < RSSI_MIN) { statFramesDroppedRssi = statFramesDroppedRssi + 1; return; }
+
+  uint32_t _cbT0 = micros();  // timed from here down — this is the expensive path
 
   uint8_t ch = (uint8_t)pkt->rx_ctrl.channel;  // actual rx channel from driver
 
@@ -1505,6 +1686,9 @@ static void IRAM_ATTR wifiSniffer(void* buf, wifi_promiscuous_pkt_type_t type) {
     }
   }
 #endif
+
+  uint32_t _cbEl = micros() - _cbT0;
+  if (_cbEl > statCbMaxUs) statCbMaxUs = _cbEl;
 }
 
 // ============================================================
@@ -1651,6 +1835,10 @@ void setup() {
   ledFlash(200);
 #endif
 
+#if defined(BOARD_LILYGO_T_DISPLAY_C5)
+  pinMode(BTN_PIN, INPUT_PULLUP);
+#endif
+
   precompileOuis();
   memset(dedupeTable, 0, sizeof(dedupeTable));
 
@@ -1689,9 +1877,9 @@ void setup() {
   esp_wifi_set_promiscuous(true);
 
   dualPrintln("[flockyou] merged WiFi detector started");
-  dualPrintf("[flockyou] mode=%s dwell_ms=%u start_channel=%u rssi_min=%d spiffs=%d\n",
-                channelModeName(), CHANNEL_DWELL_MS, currentChannel,
-                RSSI_MIN, fySpiffsReady ? 1 : 0);
+  dualPrintf("[flockyou] plan=%s dwell_ms=%u start_channel=%u band=%s rssi_min=%d spiffs=%d\n",
+                channelModeName(), (unsigned)FY_PLANS[fyPlanIdx].dwell_ms, currentChannel,
+                (g_band == BAND_5G) ? "5g" : "2g4", RSSI_MIN, fySpiffsReady ? 1 : 0);
 
   // Announce the tier config on boot so a dashboard that was already
   // listening picks up the current mute state without having to ask.
@@ -1706,6 +1894,9 @@ void setup() {
 }
 
 void loop() {
+#if defined(BOARD_LILYGO_T_DISPLAY_C5)
+  buttonTick();        // GPIO0 short/long press — manual channel/plan control
+#endif
   updateChannelMode();
   pollHostCommands();  // dashboard → device (per-tier beep mute)
   drainAlertQueue();   // Serial.printf happens here, not in callback
@@ -1714,5 +1905,6 @@ void loop() {
   ledTick();           // turn off LED after LED_FLASH_MS
   dongleDisplayTick(millis(), currentChannel, fyDetCount);
   printHeartbeat();
+  printStats();        // Phase 0 control-run instrumentation, every 10 s
   delay(1);
 }
