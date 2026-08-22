@@ -737,12 +737,11 @@ static bool          btnLongFired = false;
 // than racing the dwell timer for who owns the next hop.
 static void fyManualNextChannel() {
   const fy_plan_t* p = &FY_PLANS[fyPlanIdx];
-  if (p->n > 1) {
-    fyChanIdx = (fyChanIdx + 1) % p->n;
-    currentChannel = p->ch[fyChanIdx];
-    fySetChannel(p->band, currentChannel);
-    lastHop = millis();
-  }
+  if (p->n <= 1) return;  // camp plan — nothing to advance to, so no-op
+  fyChanIdx = (fyChanIdx + 1) % p->n;
+  currentChannel = p->ch[fyChanIdx];
+  fySetChannel(p->band, currentChannel);
+  lastHop = millis();
   fyManualHold = true;
   fySavePlanState();
 }
